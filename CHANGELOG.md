@@ -8,6 +8,38 @@ and this project adheres to
 
 ## [Unreleased]
 
+### Added
+
+- Sign-in handles the Meraki **click-through** splash, which serves no form: the
+  only control a non-JS client can use is an anchor to `…/splash/<id>/grant`,
+  and following it completes the sign-in without a form post. `grant_link` finds
+  that anchor — every candidate on the page, so a grant-shaped link in the
+  licensee's own copy above the control cannot cost the venue — and
+  `follow_grant` follows the first one `grant_allowed` permits: the splash's own
+  origin, or another `network-auth.com` front-end on the same scheme and port.
+  Rustan Coffee's `starbucks.ph` estate serves this mode (observed 2026-12-15
+  from `apac.network-auth.com`); such a venue previously logged
+  `no Meraki free-plan form on this splash page` and gave up without rotating,
+  because the free-plan form was the only control sirensong knew.
+- A grant answered with `200` rather than the expected redirect is now treated
+  as a sign-in only if the response no longer offers the control. Note this
+  guards a plausible refusal shape, not an observed one — the live venue granted
+  on the first attempt — and it changes which diagnostic appears rather than the
+  outcome `reconcile` reaches, since `wait_online` already gated the result.
+
+### Changed
+
+- The free-plan `billing_pick` form keeps first claim, so venues running it are
+  unaffected; the grant link is reached only when no usable form is found. That
+  includes a page carrying `billing_pick` without a parseable
+  `authenticity_token`, which would otherwise be declared undrivable even with a
+  working grant anchor present.
+- `Login::Unusable` now means "no control this can drive" rather than "no
+  free-plan form", and the `debug!` lines in `reconcile` say so; a control that
+  is found and rejected is `Login::Failed`. Vouchers and SMS remain unsupported.
+- The "no form or grant link" warning offers changed markup as a possible cause
+  alongside a different vendor.
+
 ## [0.1.7] - 2026-10-26
 
 ### Security

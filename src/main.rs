@@ -95,9 +95,11 @@ const STARTUP_POLL: Duration = Duration::from_secs(5);
 /// of range) does not probe every 5s indefinitely. Only reached when signing in
 /// never succeeds; the normal exit from the fast phase is success, not the clock.
 const STARTUP_WINDOW: Duration = Duration::from_secs(180);
-/// Registrable domain of the Cisco Meraki splash portals we can log into (hosts
-/// look like `n143.network-auth.com`). This is how we recognize *our* portal
-/// without ever asking which network we are on.
+/// Registrable domain of the Cisco Meraki splash portals we can log into. The
+/// front-end host varies — numbered (`n143.network-auth.com`) and regional
+/// (`apac.network-auth.com`) shapes both occur — so only the registrable domain
+/// is matched. This is how we recognize *our* portal without ever asking which
+/// network we are on.
 const PORTAL_HOST: &str = "network-auth.com";
 /// Poll interval while waiting for a rotated repeater to come back. Success is
 /// noticed on average half an interval late, so this is pure added latency on
@@ -1063,8 +1065,9 @@ fn report_mac_rotation(before: Option<&str>, after: Option<&str>) {
 
 /// Whether a splash page's host belongs to the Meraki portal family we know how
 /// to log into. Matching the registrable domain rather than an exact host keeps
-/// working as Meraki shuffles its numbered front-ends (`n143`, `n747`, …), while
-/// the leading dot stops `network-auth.com.example.org` from matching.
+/// working across Meraki's front-end names, numbered (`n143`, `n747`) and
+/// regional (`apac`) alike, while the leading dot stops
+/// `network-auth.com.example.org` from matching.
 fn is_known_portal(host: &str) -> bool {
     host == PORTAL_HOST || host.ends_with(&format!(".{PORTAL_HOST}"))
 }
@@ -1124,6 +1127,96 @@ fn billing_pick_form(html: &str) -> Option<&str> {
     let end = html[start..].find("</form>").map(|e| start + e)?;
     Some(&html[start..end])
 }
+
+/// The click-through splash's grant link, if this is one.
+///
+/// Meraki's click-through mode serves no form: the page is a terms notice whose
+/// only control a non-JS client can use is an anchor to
+/// `…/splash/<id>/grant?continue_url=…`. The consent checkbox beside it gates
+/// that anchor with CSS alone, so following it — with the session cookie the
+/// splash fetch already set — completes the sign-in without a form post.
+/// (Whether the cookie is *required* is untested; `http_login` always has one,
+/// because it must fetch the splash to learn the `<id>` anyway.)
+///
+/// A browser does more than this and does not need to be followed: the control's
+/// `onclick` HEADs the splash again to read a fresh `Continue-Url` header and
+/// navigates to the grant with that substituted in, and the page also carries a
+/// hidden, unreachable `…/login` script for the free-plan flow. The anchor's own
+/// `continue_url` is baked in and a plain GET to it authorises, so neither
+/// matters here.
+///
+/// Matched on the `/splash/<id>/grant` shape rather than the `class="button"`
+/// the live page happens to use: the class is presentation, and the full path
+/// keeps a venue's own terms or marketing anchor — the splash embeds a long
+/// block of licensee-authored copy *above* the control — from being picked up
+/// instead, since `capture` takes the first match in document order.
+///
+/// Tolerates the attribute spellings Meraki's own generator emits: either quote
+/// style, any case, and spaces around the `=` (the live page writes
+/// `onclick = "…"` and `href = url.replace(…)` that way). The leading boundary
+/// is what keeps `data-href=` and `xlink:href=` from matching.
+fn grant_links(html: &str) -> Vec<String> {
+    // Two patterns rather than one, because the regex crate has no
+    // backreferences and the closing quote must match the opening one. The
+    // value is anchored at the quote — an optional scheme and host, then the
+    // path — so a licensee's own link cannot qualify by carrying a portal URL
+    // inside its *query* (`…/r?u=https://…/splash/x/grant`). `(?i:…)` scopes the
+    // case-insensitivity to the attribute name, leaving the path case-sensitive
+    // so a venue's `…/Splash/Terms/Grant` is not a candidate at all.
+    const DOUBLE: &str = r#"(?:^|[\s"'])(?i:href)\s*=\s*"((?:(?:https?:)?//[^"/]*)?/splash/[^"/]+/grant/?(?:[?#][^"]*)?)""#;
+    const SINGLE: &str = r#"(?:^|[\s"'])(?i:href)\s*=\s*'((?:(?:https?:)?//[^'/]*)?/splash/[^'/]+/grant/?(?:[?#][^']*)?)'"#;
+    let collect = |haystack: &str| -> Vec<String> {
+        [DOUBLE, SINGLE]
+            .iter()
+            .filter_map(|p| regex::Regex::new(p).ok())
+            .flat_map(|re| {
+                re.captures_iter(haystack)
+                    .filter_map(|c| c.get(1).map(|m| m.as_str().to_string()))
+                    .collect::<Vec<_>>()
+            })
+            .collect()
+    };
+    // Prefer matches outside HTML comments, so a retired control left commented
+    // above the live one does not win. Falling back to the raw body matters
+    // because this strip is not a parser: an unbalanced `<!--` anywhere above —
+    // in a script string, or a malformed `--` without `>` — pairs with the next
+    // real `-->` and would otherwise swallow the live control and lose the venue.
+    match regex::Regex::new(r"(?s)<!--.*?-->") {
+        Ok(comments) => {
+            let outside = collect(&comments.replace_all(html, " "));
+            if outside.is_empty() {
+                collect(html)
+            } else {
+                outside
+            }
+        }
+        Err(_) => collect(html),
+    }
+}
+
+/// Whether a resolved grant URL may be fetched, given the splash that offered it.
+///
+/// Same origin always. Otherwise only another host in the portal family, and
+/// only over the same scheme — `reconcile` does not verify the splash host on
+/// every path, so the family exemption is deliberately the narrower of the two
+/// and never downgrades `https` to `http`.
+///
+/// Split out as a pure function because it is the feature's only security
+/// check, and as a branch inside `follow_grant` it could not be tested: a mock
+/// server on `127.0.0.1` never satisfies `is_known_portal`, so the family
+/// exemption stayed inert and a mutation that removed it entirely left the whole
+/// suite green.
+fn grant_allowed(splash: &reqwest::Url, grant: &reqwest::Url) -> bool {
+    if grant.origin() == splash.origin() {
+        return true;
+    }
+    let known = |u: &reqwest::Url| u.host_str().map(is_known_portal).unwrap_or(false);
+    known(grant)
+        && known(splash)
+        && grant.scheme() == splash.scheme()
+        && grant.port_or_known_default() == splash.port_or_known_default()
+}
+
 /// Follow redirects only while they stay on the portal.
 ///
 /// The chain's last hop is a bounce to the venue's own website (`continue_url`,
@@ -1163,21 +1256,14 @@ fn portal_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-/// HTTP-only captive-portal login (the fast path). Mirrors what the browser
-/// does on the Cisco Meraki splash: GET a captive-detect URL (redirects to the
-/// splash, setting a session cookie), scrape the free form's Rails
-/// `authenticity_token`, then POST it. No browser, no chromedriver.
-///
-/// Returns whether the POST was accepted; the caller confirms real
-/// connectivity. Any parsing/network failure returns `false` (and logs a
-/// `warn!` if the markup looks like it changed, since that needs a code fix).
 /// Why a sign-in attempt ended the way it did.
 ///
-/// `Unusable` matters: a Meraki portal running vouchers, SMS or click-through
-/// terms is recognised by host but has no free-plan form, so there is nothing to
-/// submit. Reporting that as a failure made the caller rotate and try again on a
-/// fresh MAC — which cannot possibly help, and rotated on networks the user
-/// never asked to rotate.
+/// `Unusable` matters: a Meraki portal running vouchers or SMS is recognised by
+/// host but offers no control this can drive — no usable free-plan form and no
+/// click-through grant link — so a fresh MAC would land on the same page.
+/// Reporting that as a failure made the caller rotate and try again, which
+/// cannot possibly help, on networks the user never asked to rotate. A control
+/// that was found and rejected is `Failed`, not `Unusable`.
 #[derive(Debug, PartialEq, Eq, Clone, Copy)]
 enum Login {
     Submitted,
@@ -1186,6 +1272,97 @@ enum Login {
     Failed,
 }
 
+/// Sign in by following the click-through grant anchor, if this splash has one.
+///
+/// `None` means the page is not a click-through splash at all, so the caller
+/// keeps its own handling; `Some(_)` means a grant link was found and reports
+/// what came of following it.
+async fn follow_grant(
+    client: &reqwest::Client,
+    splash_url: &reqwest::Url,
+    html: &str,
+) -> Option<Login> {
+    // Every candidate, not just the first. Part of the splash body is
+    // licensee-authored and sits above the control, so a single grant-shaped
+    // anchor of theirs would otherwise be picked, rejected, and the real control
+    // below it never examined — losing a venue that works.
+    let candidates = grant_links(html);
+    if candidates.is_empty() {
+        return None;
+    }
+    let mut grant_url = None;
+    for href in &candidates {
+        match splash_url.join(href) {
+            Ok(u) if grant_allowed(splash_url, &u) => {
+                grant_url = Some(u);
+                break;
+            }
+            Ok(u) => debug!(url = %u, "skipping a grant link that leaves the portal"),
+            Err(e) => debug!(error = %e, href = %href, "skipping an unresolvable grant link"),
+        }
+    }
+    let Some(grant_url) = grant_url else {
+        // `Failed`, not `Unusable`: controls were found and all declined, which
+        // is not "this portal offers nothing". `Unusable` returns `Declined`,
+        // which carries neither backoff nor a failure count, so a venue whose
+        // markup trips this would be re-fetched every poll indefinitely.
+        warn!(
+            candidates = candidates.len(),
+            "every grant link on this splash was unusable — not following any"
+        );
+        return Some(Login::Failed);
+    };
+    debug!(url = %grant_url, "following click-through portal grant link");
+    match client.get(grant_url.clone()).send().await {
+        // Success is the bounce to `continue_url`; `portal_redirect_policy`
+        // stops on that hop and hands the 30x back as the response.
+        Ok(resp) if resp.status().is_redirection() => Some(Login::Submitted),
+        Ok(resp) if resp.status().is_success() => {
+            // A 200 where the redirect was expected is ambiguous, so look at
+            // what came back: a page still offering the control cannot be the
+            // result of a successful grant. Whether Meraki actually answers a
+            // refused click-through this way has NOT been observed — the live
+            // venue granted on the first try — so this is a guard against a
+            // plausible shape, not a reproduction of a seen one.
+            let body = match resp.text().await {
+                Ok(b) => b,
+                Err(e) => {
+                    // Not `Submitted`: an unreadable body is no evidence of a
+                    // grant, and defaulting it to empty made it look like one.
+                    // `warn!` to match the sibling arms — a portal that reliably
+                    // truncates would otherwise rotate in a loop with no
+                    // diagnostic above `debug`.
+                    warn!(error = %e, url = %grant_url, "could not read the grant response body");
+                    return Some(Login::Failed);
+                }
+            };
+            if !grant_links(&html_unescape(&body)).is_empty() {
+                warn!(url = %grant_url, "the portal served a page still offering the grant control");
+                Some(Login::Failed)
+            } else {
+                Some(Login::Submitted)
+            }
+        }
+        Ok(resp) => {
+            warn!(status = %resp.status(), url = %grant_url, "the portal rejected the grant request");
+            Some(Login::Failed)
+        }
+        Err(e) => {
+            debug!(error = %e, "portal grant request failed");
+            Some(Login::Failed)
+        }
+    }
+}
+
+/// HTTP-only captive-portal login (the fast path). Mirrors what the browser does
+/// on the Cisco Meraki splash: GET a captive-detect URL (which redirects to the
+/// splash, setting a session cookie), then drive whichever control that splash
+/// offers — scrape the free form's Rails `authenticity_token` and POST it, or
+/// follow the click-through grant anchor. No browser, no chromedriver.
+///
+/// Reports only whether the portal accepted the attempt; the caller confirms
+/// real connectivity. Any parsing or network failure is a `Login::Failed`, with
+/// a `warn!` when the markup looks like it changed, since that needs a code fix.
 async fn http_login(detect_url: &str) -> Login {
     let redirect_policy = portal_redirect_policy();
     let client = match reqwest::Client::builder()
@@ -1224,11 +1401,21 @@ async fn http_login(detect_url: &str) -> Login {
     };
 
     let Some(form) = billing_pick_form(&html) else {
+        // No free-plan form. Before giving up, check for the click-through
+        // splash, which serves no form at all: Rustan Coffee's starbucks.ph
+        // estate moved to it (observed 2026-12-15, from
+        // `apac.network-auth.com`). The free-plan form stays the first branch
+        // because markets run different licensees and it costs one substring
+        // search to keep.
+        if let Some(outcome) = follow_grant(&client, &final_url, &html).await {
+            return outcome;
+        }
         warn!(
-            "no Meraki free-plan form on this splash page — sirensong only handles the Meraki \
-             free-plan portal, so this may be a different vendor (or Meraki markup that changed)"
+            "no Meraki free-plan form or click-through grant link on this splash page — this may \
+             be a different vendor, Meraki running vouchers or SMS (neither is supported), or \
+             markup that changed"
         );
-        // Not a failure: there is no form to submit, so a fresh MAC changes
+        // Not a failure: there is nothing to submit, so a fresh MAC changes
         // nothing. Saying "failed" here made the caller rotate at venues it
         // fundamentally cannot sign into.
         return Login::Unusable;
@@ -1241,6 +1428,14 @@ async fn http_login(detect_url: &str) -> Login {
     // on markup that had not meaningfully changed. The `continue_url` pattern
     // below already allowed for it; the two disagreed for no reason.
     let Some(token) = capture(form, r#"name="authenticity_token"[^>]*value="([^"]+)""#) else {
+        // `billing_pick_form` keys on the bare substring `billing_pick` plus the
+        // nearest preceding `<form`, so a click-through page that merely
+        // mentions it — a stale script, an analytics tag, a line of terms copy —
+        // lands here with no token. Try the grant link before declaring the page
+        // undrivable, or such a venue would be refused despite being drivable.
+        if let Some(outcome) = follow_grant(&client, &final_url, &html).await {
+            return outcome;
+        }
         warn!(
             "authenticity_token missing from the free-plan form — the Meraki splash markup \
              has likely changed"
@@ -1403,7 +1598,8 @@ async fn reconcile(cfg: &Config) -> Outcome {
     // Rotating costs ~31s of downtime and burns a MAC against a per-device cap,
     // and it is only *needed* when the portal refuses us. Arriving at a cafe, or
     // powering the router on there, the current MAC usually has quota — the cap
-    // resets between visits — so the whole re-auth is a 4s form POST. Ordering it
+    // resets between visits — so the whole re-auth is a single form POST or
+    // grant GET. Ordering it
     // this way is strictly better: ~4s wasted when the portal does refuse,
     // ~31s and a MAC saved every time it doesn't.
     debug!("trying the portal on the current MAC before rotating");
@@ -1412,11 +1608,11 @@ async fn reconcile(cfg: &Config) -> Outcome {
             debug!(method = "http", "authenticated without rotating");
             return Outcome::Online;
         }
-        // Recognised portal we cannot drive (vouchers, SMS, click-through). A
-        // fresh MAC lands on the same unusable form, so stop here rather than
-        // rotating a network the user never asked us to rotate.
+        // Recognised portal we cannot drive (vouchers, SMS). A fresh MAC lands
+        // on the same unusable page, so stop here rather than rotating a network
+        // the user never asked us to rotate.
         Login::Unusable => {
-            debug!("this portal has no free-plan form; nothing to do here");
+            debug!("this portal offers nothing we can submit; nothing to do here");
             return Outcome::Declined;
         }
         _ => {}
@@ -1462,7 +1658,7 @@ async fn reconcile(cfg: &Config) -> Outcome {
             Outcome::Online
         }
         Login::Unusable => {
-            debug!("this portal has no free-plan form; nothing to do here");
+            debug!("this portal offers nothing we can submit; nothing to do here");
             Outcome::Declined
         }
         _ => {
@@ -2770,6 +2966,9 @@ mod tests {
     fn known_portal_matches_meraki_front_ends() {
         assert!(is_known_portal("n143.network-auth.com"));
         assert!(is_known_portal("n747.network-auth.com"));
+        // Regional front-end, as served to the live venue on 2026-12-15. The
+        // suffix match always covered it; nothing asserted it.
+        assert!(is_known_portal("apac.network-auth.com"));
         assert!(is_known_portal("network-auth.com"));
     }
 
@@ -2828,4 +3027,516 @@ mod tests {
 
         assert_eq!(portal_host(&format!("{base}/generate_204")).await, None);
     }
+
+    // A hostile *composite*, not a transcript of the live page — worth being
+    // exact about, since the live splash is milder than this on every axis. It
+    // carries two hrefs (an asset `<base>` and the control), no `<a>` anywhere in
+    // the licensee copy, `class="button"` *on* the control, and escaping only
+    // inside the control's `continue_url` value rather than its path. The decoy
+    // link, the class moved off the control and the escaped path slashes are all
+    // invented here to make the matcher prove it keys on the path rather than
+    // the class or document order.
+    #[test]
+    fn grant_link_finds_the_control_on_a_real_shaped_splash() {
+        let page = r#"<div class="terms">
+             <a class="button" href="https:&#x2F;&#x2F;starbucks.ph&#x2F;legal&#x2F;grant">Terms &amp; Privacy</a>
+             <p>Contact details for the licensee's data protection officer.</p>
+           </div>
+           <div class="consent-area">
+             <input type="checkbox" id="agree" class="consent-input">
+             <a href = "https:&#x2F;&#x2F;apac.network-auth.com&#x2F;splash&#x2F;sQnSXcZzb.6.747&#x2F;grant?continue_url=https:&#x2F;&#x2F;starbucks.ph&#x2F;" onclick = "javascript:(function(){})()">Connect</a>
+           </div>
+           <script>var url = '/splash/sQnSXcZzb.6.747/grant?continue_url=PLACEHOLDER';</script>"#;
+        assert_eq!(
+            grant_links(&html_unescape(page))
+                .first()
+                .map(String::as_str),
+            Some(
+                "https://apac.network-auth.com/splash/sQnSXcZzb.6.747/grant?continue_url=https://starbucks.ph/"
+            ),
+            "must pick the splash's own grant control, not the venue's legal link"
+        );
+    }
+
+    // Each of these matched the first version of this regex and would have sent
+    // the sign-in GET somewhere it does not belong, or to a link the licensee
+    // wrote rather than the portal.
+    #[test]
+    fn grant_link_rejects_lookalike_hrefs() {
+        for (label, html) in [
+            (
+                "data-href",
+                r#"<div data-href="https://evil.test/splash/x/grant">"#,
+            ),
+            (
+                "xlink:href",
+                r#"<a xlink:href="https://evil.test/splash/x/grant">"#,
+            ),
+            (
+                "venue legal link",
+                r#"<a href="https://starbucks.ph/legal/grant">terms</a>"#,
+            ),
+            ("plural /grants", r#"<a href="/splash/x/grants">"#),
+            ("voucher splash", r#"<a href="/splash/voucher">code</a>"#),
+            // `(?i)` applied to the whole pattern made the path
+            // case-insensitive too, widening the decoy class to a venue's own
+            // `…/Splash/Terms/Grant`.
+            ("upper-case path", r#"<a href="/Splash/Terms/Grant">"#),
+            ("no href keyword", r#"<a data="/splash/x/grant">"#),
+        ] {
+            assert!(
+                grant_links(html).is_empty(),
+                "{label} must not be taken as a grant control"
+            );
+        }
+    }
+
+    // The attribute spellings Meraki's generator emits. `href = "` with spaces
+    // is not hypothetical: the live page writes `onclick = "` and
+    // `href = url.replace(` that way — though the control's own `href` has no
+    // spaces, so this tolerance is an inference about the generator rather than
+    // an observed shape. Each case expects a *distinct* URL, so an
+    // implementation returning a hardcoded one cannot pass.
+    #[test]
+    fn grant_link_tolerates_attribute_spelling() {
+        for (label, html, expected) in [
+            (
+                "spaces around =",
+                r#"<a href = "/splash/spaced/grant">"#,
+                "/splash/spaced/grant",
+            ),
+            (
+                "uppercase attr",
+                r#"<a HREF="/splash/upper/grant">"#,
+                "/splash/upper/grant",
+            ),
+            (
+                "single quotes",
+                r#"<a href='/splash/quoted/grant'>"#,
+                "/splash/quoted/grant",
+            ),
+            (
+                "newline before attr",
+                "<a\nhref=\"/splash/wrapped/grant\">",
+                "/splash/wrapped/grant",
+            ),
+        ] {
+            assert_eq!(
+                grant_links(html).first().map(String::as_str),
+                Some(expected),
+                "{label} should still be found"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn http_login_follows_click_through_grant() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+
+        // Click-through splash: no form anywhere, only the grant anchor. Given
+        // relative, so this also covers resolving it against the splash URL.
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<div class="consent-area">
+                     <input type="checkbox" id="agree">
+                     <a class="button" href="/splash/abc.6.747/grant?continue_url=https%3A%2F%2Fexample%2F">Connect</a>
+                   </div>"#,
+            ))
+            .mount(&server)
+            .await;
+
+        // The grant GET is the entire sign-in, so it must happen exactly once.
+        // Its redirect stays on the mock server: against the real portal the
+        // bounce out to `continue_url` is cut short by `portal_redirect_policy`,
+        // but that only fires when the previous host is a *known* portal, which
+        // `127.0.0.1` is not — so here the hop is followed and has to land
+        // somewhere that answers.
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(
+                ResponseTemplate::new(302).insert_header("location", format!("{base}/continued")),
+            )
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/continued"))
+            .respond_with(ResponseTemplate::new(200))
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Submitted,
+            "http_login should sign in via the click-through grant link"
+        );
+        // MockServer's Drop verifies the grant was hit exactly once.
+    }
+
+    // A splash with neither control is still `Unusable`, not `Failed` — the
+    // distinction is what stops the caller rotating pointlessly.
+    #[tokio::test]
+    async fn http_login_reports_unusable_without_form_or_grant() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(
+                ResponseTemplate::new(200)
+                    .set_body_string(r#"<a href="/splash/voucher">Enter voucher code</a>"#),
+            )
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Unusable
+        );
+    }
+
+    // The denial shape. Meraki answers a refused click-through by re-serving the
+    // splash with a 200, so treating any 2xx as success reported exactly the
+    // failure case as a sign-in. Told apart by the grant control still being
+    // there — the page served after a real grant carries none.
+    #[tokio::test]
+    async fn http_login_rejects_a_grant_that_re_serves_the_splash() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let splash = r#"<a href="/splash/abc.6.747/grant?continue_url=x">Connect</a>"#;
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(splash))
+            .mount(&server)
+            .await;
+        // 200, and the control is still on the page: not a grant.
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(splash))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Failed,
+            "a re-served splash is a refusal, not a sign-in"
+        );
+    }
+
+    // An absolute or protocol-relative href could aim the sign-in GET at any
+    // host, and part of the splash body is licensee-authored. The request must
+    // not be made at all.
+    #[tokio::test]
+    async fn http_login_refuses_an_off_host_grant_link() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+        let port = server.address().port();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        // `localhost` resolves to the same server, so the only thing stopping the
+        // GET is the host comparison — if it is dropped, the mock below is hit
+        // and its `expect(0)` fails the test.
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<a href="http://localhost:{port}/splash/abc.6.747/grant">Connect</a>"#
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(ResponseTemplate::new(302).insert_header("location", "/"))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Failed,
+            "an off-origin grant link must not be followed"
+        );
+    }
+
+    // The `billing_pick` substring plus the nearest preceding `<form>` is enough
+    // for `billing_pick_form` to claim a page, so a click-through splash that
+    // merely mentions the string reaches the token check and fails it. Without
+    // the fallback from that arm such a venue is declared undrivable with a
+    // working grant anchor sitting on the page. Deleting the fallback leaves
+    // every other test green, so this is the only thing pinning it.
+    #[tokio::test]
+    async fn http_login_falls_back_to_grant_when_the_form_has_no_token() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<form><script>trackEvent("billing_pick");</script></form>
+                   <a href="/splash/abc.6.747/grant?continue_url=x">Connect</a>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Submitted
+        );
+    }
+
+    // The feature's only security check. As a branch inside `follow_grant` it
+    // was untestable — a mock server on `127.0.0.1` never satisfies
+    // `is_known_portal`, so the portal-family exemption stayed inert and
+    // mutating the guard to `!known(splash)`, a total bypass on any real portal,
+    // left all 57 tests green.
+    #[test]
+    fn grant_allowed_only_within_the_portal() {
+        let u = |s: &str| reqwest::Url::parse(s).unwrap();
+        let splash = u("https://apac.network-auth.com/splash/abc/");
+        for (label, grant, want) in [
+            (
+                "same origin",
+                "https://apac.network-auth.com/splash/abc/grant",
+                true,
+            ),
+            (
+                "sibling front-end",
+                "https://n143.network-auth.com/splash/abc/grant",
+                true,
+            ),
+            (
+                "off-portal host",
+                "https://evil.test/splash/abc/grant",
+                false,
+            ),
+            (
+                "lookalike domain",
+                "https://evil-network-auth.com/splash/abc/grant",
+                false,
+            ),
+            (
+                "suffix-smuggling domain",
+                "https://network-auth.com.evil.test/splash/abc/grant",
+                false,
+            ),
+            (
+                "scheme downgrade on a sibling",
+                "http://n143.network-auth.com/splash/abc/grant",
+                false,
+            ),
+            (
+                "odd port, same host",
+                "https://apac.network-auth.com:8443/splash/abc/grant",
+                false,
+            ),
+        ] {
+            assert_eq!(grant_allowed(&splash, &u(grant)), want, "{label}");
+        }
+
+        // A splash served from somewhere unrecognised gets no family exemption:
+        // `reconcile` does not check the portal host on every path that reaches
+        // `http_login`, so same-origin is all that is allowed there.
+        let foreign = u("https://evil.test/splash/abc/");
+        assert!(grant_allowed(
+            &foreign,
+            &u("https://evil.test/splash/abc/grant")
+        ));
+        assert!(!grant_allowed(
+            &foreign,
+            &u("https://apac.network-auth.com/splash/abc/grant")
+        ));
+    }
+
+    // The licensee's copy sits above the control, so an anchor of theirs that
+    // merely carries a portal URL inside its query must not be taken for the
+    // control — which an unanchored match did, and then rejected as off-origin,
+    // losing the venue with the real control untouched further down the page.
+    #[test]
+    fn grant_link_skips_a_licensee_link_carrying_a_portal_url() {
+        let html = r#"<a href="https://starbucks.ph/r?u=https://apac.network-auth.com/splash/abc/grant">trouble connecting?</a>
+           <a href="https://apac.network-auth.com/splash/abc.6.747/grant?continue_url=x">Connect</a>"#;
+        assert_eq!(
+            grant_links(html).first().map(String::as_str),
+            Some("https://apac.network-auth.com/splash/abc.6.747/grant?continue_url=x")
+        );
+    }
+
+    // A grant-shaped decoy on another host, above the control. Narrowing the
+    // pattern did not fix this class — only one shape of it — because the
+    // matcher returned a single candidate: the decoy was picked, rejected as
+    // off-origin, and the working control below it never looked at, so a
+    // drivable venue failed and rotated on every poll forever. `follow_grant`
+    // now walks candidates and takes the first allowed one.
+    #[tokio::test]
+    async fn http_login_skips_a_decoy_grant_link_above_the_control() {
+        use wiremock::matchers::{method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"<a href="https://starbucks.ph/splash/terms/grant">Terms</a>
+                   <a href="/splash/abc.6.747/grant?continue_url=x">Connect</a>"#,
+            ))
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Submitted,
+            "a decoy above the control must not cost the venue"
+        );
+    }
+
+    // The comment strip is not a parser. An unbalanced `<!--` above the control
+    // pairs with the next real `-->` and would swallow it, so the raw body is
+    // searched as a fallback — losing the venue is worse than honouring a
+    // commented-out control.
+    #[test]
+    fn grant_link_survives_an_unbalanced_comment() {
+        let html = "<!-- banner --\n <a href=\"/splash/abc/grant\">C</a> <!-- end -->";
+        assert_eq!(
+            grant_links(html).first().map(String::as_str),
+            Some("/splash/abc/grant")
+        );
+    }
+
+    // The invariant the comment strip actually buys: a retired control left
+    // commented above the live one must not win on document order. A page whose
+    // *only* control is commented out is still followed — the fallback above
+    // prefers that over losing a venue, and the URL is the portal's own.
+    #[test]
+    fn grant_link_prefers_a_live_control_over_a_commented_one() {
+        let html = r#"<!-- <a href="/splash/old/grant">old</a> -->
+           <a href="/splash/abc.6.747/grant?continue_url=x">Connect</a>"#;
+        assert_eq!(
+            grant_links(html).first().map(String::as_str),
+            Some("/splash/abc.6.747/grant?continue_url=x")
+        );
+    }
+
+    // The free-plan form keeps first claim. Without this, swapping the two
+    // branches leaves the whole suite green, so the CHANGELOG's "venues still
+    // running it are unaffected" rested on nothing.
+    #[tokio::test]
+    async fn http_login_prefers_the_free_plan_form_over_a_grant_link() {
+        use wiremock::matchers::{body_string_contains, method, path};
+        use wiremock::{Mock, MockServer, ResponseTemplate};
+
+        let server = MockServer::start().await;
+        let base = server.uri();
+
+        Mock::given(method("GET"))
+            .and(path("/generate_204"))
+            .respond_with(
+                ResponseTemplate::new(307).insert_header("location", format!("{base}/splash")),
+            )
+            .mount(&server)
+            .await;
+        // Both controls present.
+        Mock::given(method("GET"))
+            .and(path("/splash"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(format!(
+                r#"<a href="/splash/abc.6.747/grant">Connect</a>
+                   <form action="{base}/splash/billing_pick" method="post">
+                     <input type="hidden" name="authenticity_token" value="FREE_TOKEN" />
+                   </form>"#
+            )))
+            .mount(&server)
+            .await;
+        Mock::given(method("POST"))
+            .and(path("/splash/billing_pick"))
+            .and(body_string_contains("authenticity_token=FREE_TOKEN"))
+            .respond_with(ResponseTemplate::new(200))
+            .expect(1)
+            .mount(&server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/splash/abc.6.747/grant"))
+            .respond_with(ResponseTemplate::new(302))
+            .expect(0)
+            .mount(&server)
+            .await;
+
+        assert_eq!(
+            http_login(&format!("{base}/generate_204")).await,
+            Login::Submitted
+        );
+    }
 }
+

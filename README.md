@@ -5,20 +5,21 @@ Starbucks Wi-Fi captive portals. It authenticates over plain HTTP and rolls a
 fresh MAC address on each reconnect, so the portal's per-device time limit never
 runs out.
 
-**Which Starbucks?** The ones running a **Cisco Meraki free-plan splash.** There
-is no single worldwide Starbucks portal — markets are run by different
-licensees, and each picks its own captive-portal vendor. So this working at your
-Starbucks says nothing about the one in the next country, and possibly not the
-next city. Check before assuming:
+**Which Starbucks?** The ones running a **Cisco Meraki splash** in either
+free-plan or click-through mode. There is no single worldwide Starbucks portal —
+markets are run by different licensees, and each picks its own captive-portal
+vendor. So this working at your Starbucks says nothing about the one in the next
+country, and possibly not the next city. Check before assuming:
 
 ```bash
 RUST_LOG=debug sirensong --once
 ```
 
 The log names the portal it found and whether it could use it.
-`no Meraki free-plan form on this splash page` means a different vendor, or
-Meraki running vouchers, click-through terms, or SMS instead — none of which are
-supported.
+`no Meraki free-plan form or click-through grant link on this splash page` means
+a different vendor, Meraki running vouchers or SMS instead (neither is
+supported), or markup that changed — a venue that used to work suggests the
+latter.
 
 ## Prerequisites
 
@@ -111,7 +112,7 @@ sirensong [OPTIONS] [SSID]
 
 By default it logs plain status lines — when you are watching, when you are good
 to browse, and when the connection drops. For the underlying mechanics (MAC
-cycling, association attempts, portal form submission), set `RUST_LOG=debug`.
+cycling, association attempts, portal sign-in), set `RUST_LOG=debug`.
 
 Before doing anything, sirensong runs a lightweight `generate_204` connectivity
 check and exits early if you are already online, so repeated runs are cheap.
@@ -130,13 +131,13 @@ sirensong -i 30                 # poll every 30s
 ```
 
 **On other SSIDs:** the SSID argument only changes which network it joins — the
-portal login itself is hardcoded to the Cisco Meraki **free-plan** splash. So a
-different SSID works if the network is open with no portal at all (it
-associates, sees connectivity, and does nothing further), or if it runs that
-same Meraki free-plan splash. Any other portal — a different vendor, or Meraki
-configured for vouchers, click-through terms, or SMS — is not supported.
-Sirensong recognises that there is no free-plan form to submit, says so, and
-stops there rather than retrying or rotating: a fresh MAC would land on the same
+portal login itself is hardcoded to the Cisco Meraki splash in its **free-plan**
+and **click-through** modes. So a different SSID works if the network is open
+with no portal at all (it associates, sees connectivity, and does nothing
+further), or if it runs one of those two Meraki splashes. Any other portal — a
+different vendor, or Meraki configured for vouchers or SMS — is not supported.
+Sirensong recognises that there is nothing it can submit, says so, and stops
+there rather than retrying or rotating: a fresh MAC would land on the same
 unusable page.
 
 It only reconnects when it confirms it is offline (several failed probes, so a
@@ -270,8 +271,8 @@ What differs from the laptop path:
   normally reset — and that takes ~2s. It only rotates when the portal actually
   refuses.
 - **It only rotates on the network you configured.** Anywhere else it will still
-  sign into a Meraki free-plan splash if it finds one, but it will not touch the
-  radio's identity.
+  sign into a Meraki splash if it finds one, but it will not touch the radio's
+  identity.
 - **It will not rotate when the Wi-Fi station isn't the uplink.** On ethernet or
   a tether, changing the station MAC would achieve nothing, so it declines and
   says so.
