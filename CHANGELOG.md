@@ -8,6 +8,8 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.8] - 2026-12-15
+
 ### Added
 
 - Sign-in handles the Meraki **click-through** splash, which serves no form: the
@@ -315,7 +317,8 @@ Initial release.
 - The Python implementation and the bundled systemd unit (watch mode covers the
   latter).
 
-[unreleased]: https://github.com/junjitree/sirensong/compare/v0.1.7...main
+[unreleased]: https://github.com/junjitree/sirensong/compare/v0.1.8...main
+[0.1.8]: https://github.com/junjitree/sirensong/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/junjitree/sirensong/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/junjitree/sirensong/compare/v0.1.5...v0.1.6
 [0.1.5]: https://github.com/junjitree/sirensong/compare/v0.1.4...v0.1.5
