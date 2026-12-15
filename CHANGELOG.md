@@ -8,6 +8,17 @@ and this project adheres to
 
 ## [Unreleased]
 
+## [0.1.9] - 2026-12-15
+
+### Fixed
+
+- Refreshed the lockfile to drop four packages that had been yanked from
+  crates.io — `pin-project-lite` 0.2.17 and the `serde` 1.0.229 trio — which had
+  been failing the weekly `cargo audit` job on every run since 2026-11-23.
+- Restored formatting that `cargo fmt --all --check` rejects. Because that is
+  CI's first step, clippy, the tests and the release build were skipped rather
+  than run, so 0.1.8 was tagged on a tree CI never actually checked.
+
 ## [0.1.8] - 2026-12-15
 
 ### Added
@@ -317,7 +328,8 @@ Initial release.
 - The Python implementation and the bundled systemd unit (watch mode covers the
   latter).
 
-[unreleased]: https://github.com/junjitree/sirensong/compare/v0.1.8...main
+[unreleased]: https://github.com/junjitree/sirensong/compare/v0.1.9...main
+[0.1.9]: https://github.com/junjitree/sirensong/compare/v0.1.8...v0.1.9
 [0.1.8]: https://github.com/junjitree/sirensong/compare/v0.1.7...v0.1.8
 [0.1.7]: https://github.com/junjitree/sirensong/compare/v0.1.6...v0.1.7
 [0.1.6]: https://github.com/junjitree/sirensong/compare/v0.1.5...v0.1.6
