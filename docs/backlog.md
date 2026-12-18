@@ -3,6 +3,22 @@
 Open items for sirensong. Delete an entry when it ships — `git log` is the
 history.
 
+## Retire the free-plan (`billing_pick`) route
+
+Starbucks PH venues are moving from Meraki's free-plan form to the click-through
+grant link. Venues confirmed serving click-through:
+
+1. 2026-12-15: the venue behind `d89fb59` (apac.network-auth.com).
+2. 2026-12-18: a second venue, which signed in on the new route.
+
+**Decision (user, 2026-12-18):** after a third venue confirms click-through,
+remove the free-plan route: `billing_pick_form`, the form scrape and POST in
+`http_login`, and the `Unusable` branch for an unparseable `authenticity_token`.
+Removing it also settles "a broken free-plan form never rotates" below, because
+that path goes away. After removal, a venue still serving the old form gets
+`Login::Unusable` and is never signed in, so confirm no venue in regular use
+still serves it.
+
 ## Click-through portal: open questions
 
 Raised during the 2026-12-15 review of the Meraki click-through support
