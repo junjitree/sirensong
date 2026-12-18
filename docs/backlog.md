@@ -44,11 +44,20 @@ every device. Declined for that reason, as was approving Meta subnet routes on
 Vultr: with no headscale ACL policy, the routes reached the iPhone and
 harryfocker too.
 
-**Workaround in use:** `~/.local/bin/meta-tunnel` on the T14 (not in any repo).
-It runs `sshuttle` over SSH to Vultr for Meta's prefixes only, so the portal
-stays direct, and it covers hotspot clients. A guard chain keeps the 0.0.0.0
-listener off the venue Wi-Fi. TCP only: QUIC to Meta still fails, and apps fall
-back to TCP.
+**Workaround in use:** `~/.local/bin/meta-tunnel` on the T14 (not in any repo;
+the source of truth is that file). It runs `sshuttle` over SSH to Vultr for
+Meta's prefixes only, so the portal stays direct, and it covers hotspot clients.
+It also adds two iptables chains. `META_TUNNEL_GUARD` keeps the 0.0.0.0 listener
+off the venue Wi-Fi. `META_TUNNEL_QUIC` rejects UDP 443 to Meta, so Chromium and
+the apps fall back to TCP, which goes through the tunnel; without it, Chromium
+stayed on throttled QUIC and Facebook still crawled. Verified 2026-12-18: Vultr
+saw the tunneled connections, and the hotspot phone's Meta traffic used the
+tunnel.
+
+**Venue bandwidth is the remaining limit.** Through the tunnel and direct alike,
+the T14 got about 250 KB/s (~2 Mbit/s), and hotspot clients share it. Vultr's
+own link measured 32 MB/s, so the tunnel is not the bottleneck. Untested:
+whether this is a per-device cap.
 
 ## Click-through portal: open questions
 
