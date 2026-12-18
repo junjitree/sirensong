@@ -36,12 +36,19 @@ Measured from the T14 on "Starbucks Customer" on 2026-12-18:
 - **Unknown:** whether Starbucks' Meraki or their ISP (Rise) does the filtering.
   Both sit upstream of every test we ran.
 
-Vultr now advertises Meta's AS32934 prefixes (collapsed from RADb) as subnet
-routes, approved in headscale. They are meant for the T14 only, but headscale
-has no ACL policy, so any node with accept-routes picks them up. On 2026-12-18
-that included the iPhone and harryfocker. On the T14 they do nothing until
-WireGuard gets through, for example by forcing DERP with
-`TS_DEBUG_ALWAYS_USE_DERP=true` in `/etc/default/tailscaled`, which is untested.
+Tailscale's public DERP relays are also blocked: the TLS connection to
+`derp20*.tailscale.com` is reset, while headscale's embedded DERP on
+`vultr.junji.sh` answers. So the tailnet cannot carry traffic from the venue
+unless headscale serves only its own relay, which would change relaying for
+every device. Declined for that reason, as was approving Meta subnet routes on
+Vultr: with no headscale ACL policy, the routes reached the iPhone and
+harryfocker too.
+
+**Workaround in use:** `~/.local/bin/meta-tunnel` on the T14 (not in any repo).
+It runs `sshuttle` over SSH to Vultr for Meta's prefixes only, so the portal
+stays direct, and it covers hotspot clients. A guard chain keeps the 0.0.0.0
+listener off the venue Wi-Fi. TCP only: QUIC to Meta still fails, and apps fall
+back to TCP.
 
 ## Click-through portal: open questions
 
