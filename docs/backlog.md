@@ -19,6 +19,30 @@ that path goes away. After removal, a venue still serving the old form gets
 `Login::Unusable` and is never signed in, so confirm no venue in regular use
 still serves it.
 
+## Starbucks network: Meta throttled, WireGuard blocked
+
+Not a sirensong bug, but it surprises everyone who uses the venue Wi-Fi.
+Measured from the T14 on "Starbucks Customer" on 2026-12-18:
+
+- **Meta is throttled by SNI and by destination IP.** Google loaded in 0.25s;
+  Facebook took 3-10s for TLS and timed out mid-page, Instagram never connected,
+  and HTTP/3 failed to Facebook but worked to Google. A TLS handshake naming
+  `www.facebook.com` sent to a Google IP stalled the same way, so the filter
+  reads the SNI. ICMP to Meta was a normal ~22ms. Through an SSH SOCKS proxy to
+  the Vultr VPS, both sites loaded in under 2s.
+- **WireGuard is blocked, but Tailscale disco is not.** `tailscale ping` (disco)
+  to Vultr succeeded direct, while `--tsmp` and `--icmp` (inside WireGuard)
+  timed out. So the tailnet looks connected and carries nothing.
+- **Unknown:** whether Starbucks' Meraki or their ISP (Rise) does the filtering.
+  Both sit upstream of every test we ran.
+
+Vultr now advertises Meta's AS32934 prefixes (collapsed from RADb) as subnet
+routes, approved in headscale. They are meant for the T14 only, but headscale
+has no ACL policy, so any node with accept-routes picks them up. On 2026-12-18
+that included the iPhone and harryfocker. On the T14 they do nothing until
+WireGuard gets through, for example by forcing DERP with
+`TS_DEBUG_ALWAYS_USE_DERP=true` in `/etc/default/tailscaled`, which is untested.
+
 ## Click-through portal: open questions
 
 Raised during the 2026-12-15 review of the Meraki click-through support
